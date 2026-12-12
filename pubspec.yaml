@@ -1,0 +1,22 @@
+name: gunluk
+description: Sade ve kişisel günlük ajanda.
+publish_to: "none"
+version: 0.2.0+2
+
+environment:
+  sdk: ^3.14.0
+  flutter: ">=3.50.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  material_ui: ^1.13.0
+  sqflite: ^2.4.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
