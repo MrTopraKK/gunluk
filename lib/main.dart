@@ -1,9 +1,13 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'agenda_query.dart';
 import 'agenda_store.dart';
 import 'entry_dialog.dart';
+import 'phone_calendar.dart';
+import 'reminder_service.dart';
 
 void main() => runApp(const GunlukApp());
 
@@ -45,6 +49,9 @@ class TodayPage extends StatefulWidget {
 
 class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
   final _store = AgendaStore();
+  final _reminders = ReminderService();
+  final _agendaSearch = TextEditingController();
+  AgendaFilter _agendaFilter = AgendaFilter.all;
   List<AgendaItem> _items = [];
   List<Habit> _habits = [];
   DateTime _today = DateUtils.dateOnly(DateTime.now());
@@ -53,6 +60,10 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
   bool _loading = true;
   bool _writing = false;
   bool _loadFailed = false;
+  ReminderStatus _reminderStatus = ReminderStatus.ready;
+  bool _requestedReminderPermission = false;
+  bool _changingReminderSettings = false;
+  bool _openingCalendar = false;
 
   @override
   void initState() {
@@ -65,13 +76,18 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
   @override
   void dispose() {
     _dayTimer?.cancel();
+    _agendaSearch.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) _updateDay();
+    if (state != AppLifecycleState.resumed) return;
+    _updateDay();
+    if (!_loading && !_writing && !_loadFailed) {
+      unawaited(_refreshReminders());
+    }
   }
 
   void _updateDay() {
@@ -99,6 +115,38 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
     } finally {
       if (mounted) setState(() => _loading = false);
     }
+    if (mounted && !_loadFailed) await _refreshReminders();
+  }
+
+  Future<void> _refreshReminders({bool requestPermission = false}) async {
+    final status = await _reminders.sync(
+      _items,
+      requestPermission: requestPermission,
+    );
+    if (mounted) setState(() => _reminderStatus = status);
+  }
+
+  Future<void> _changeReminderSettings() async {
+    if (_changingReminderSettings) return;
+    setState(() => _changingReminderSettings = true);
+    try {
+      if (_reminderStatus == ReminderStatus.permissionRequired) {
+        if (!_requestedReminderPermission) {
+          _requestedReminderPermission = true;
+          await _refreshReminders(requestPermission: true);
+        } else if (!await _reminders.openSettings() && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Telefon ayarlarından Günlük bildirimlerini aç.'),
+            ),
+          );
+        }
+      } else {
+        await _refreshReminders();
+      }
+    } finally {
+      if (mounted) setState(() => _changingReminderSettings = false);
+    }
   }
 
   Future<bool> _write(Future<void> Function() action) async {
@@ -115,11 +163,71 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _change(Future<void> Function() action) async {
-    if (await _write(action) || !mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Değişiklik kaydedilemedi. Tekrar dene.')),
+  Future<void> _change(
+    Future<void> Function() action, {
+    String? successMessage,
+    SnackBarAction? successAction,
+  }) async {
+    final saved = await _write(action);
+    if (!mounted) return;
+    final message = saved
+        ? successMessage
+        : 'Değişiklik kaydedilemedi. Tekrar dene.';
+    if (message != null) {
+      final messenger = ScaffoldMessenger.of(context);
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
+        SnackBar(content: Text(message), action: saved ? successAction : null),
+      );
+    }
+  }
+
+  Future<void> _postpone(AgendaItem item, DateTime newDate) {
+    final dateLabel = MaterialLocalizations.of(context)
+        .formatMediumDate(newDate);
+    return _change(
+      () => _store.saveItem(item.onDate(newDate)),
+      successMessage: 'Kayıt $dateLabel tarihine taşındı.',
+      successAction: _tab == 0
+          ? SnackBarAction(label: 'Ajandayı aç', onPressed: _showFullAgenda)
+          : null,
     );
+  }
+
+  void _showFullAgenda() {
+    setState(() {
+      _agendaSearch.clear();
+      _agendaFilter = AgendaFilter.all;
+      _tab = 1;
+    });
+  }
+
+  Future<void> _openCalendar(AgendaItem item) async {
+    if (_openingCalendar) return;
+    setState(() => _openingCalendar = true);
+    try {
+      await openCalendarEditor(item);
+    } on PlatformException catch (error) {
+      if (mounted) {
+        final message = switch (error.code) {
+          'calendar_unavailable' =>
+            'Bu cihazda bir takvim düzenleyicisi açılamadı.',
+          'calendar_permission' =>
+            'Takvim erişimini telefon ayarlarından açabilirsin.',
+          _ => 'Takvim açılamadı. Tekrar dene.',
+        };
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(message)));
+      }
+    } on MissingPluginException {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Bu cihazda takvim düzenleyicisi yok.')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _openingCalendar = false);
+    }
   }
 
   Future<void> _editItem([AgendaItem? item]) => showDialog<void>(
@@ -142,8 +250,9 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
             ),
           ),
         );
-        if (saved && mounted && !DateUtils.isSameDay(date, _today)) {
-          setState(() => _tab = 1);
+        if (saved && mounted) {
+          final showInAgenda = _tab == 0 && !DateUtils.isSameDay(date, _today);
+          if (showInAgenda || (_tab == 1 && item == null)) _showFullAgenda();
         }
         return saved;
       },
@@ -190,10 +299,10 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
     final todayItems = _items
         .where((item) => DateUtils.isSameDay(item.date, _today))
         .toList();
-    final days = <DateTime, List<AgendaItem>>{};
-    for (final item in _items) {
-      (days[item.date] ??= []).add(item);
-    }
+    final earlierItems = _tab == 0
+        ? pendingBefore(_items, _today)
+        : <AgendaItem>[];
+    final reminderNotice = _reminderNotice();
 
     return Scaffold(
       body: SafeArea(
@@ -217,6 +326,10 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
                 style: Theme.of(context).textTheme.headlineMedium,
               ),
               const SizedBox(height: 20),
+              if (_tab != 2 && !_loadFailed && reminderNotice != null) ...[
+                reminderNotice,
+                const SizedBox(height: 16),
+              ],
               if (_loadFailed) ...[
                 const Text('Kayıtlar açılırken bir sorun oluştu.'),
                 Align(
@@ -233,6 +346,19 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
                   const _EmptyCard('Bugün için kayıt yok.')
                 else
                   for (final item in todayItems) _agendaTile(item),
+                if (earlierItems.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  ExpansionTile(
+                    title: const Text('Önceki günlerden'),
+                    subtitle: Text('${earlierItems.length} bekleyen kayıt'),
+                    shape: const Border(),
+                    collapsedShape: const Border(),
+                    children: [
+                      for (final item in earlierItems)
+                        _agendaTile(item, showDate: true),
+                    ],
+                  ),
+                ],
                 const SizedBox(height: 24),
                 Text(
                   'Alışkanlıklar',
@@ -250,19 +376,9 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
                   )
                 else
                   for (final habit in _habits) _habitTile(habit),
-              ] else if (_tab == 1) ...[
-                if (days.isEmpty) const _EmptyCard('Ajandanda kayıt yok.'),
-                for (final entry in days.entries) ...[
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 8, top: 8),
-                    child: Text(
-                      material.formatFullDate(entry.key),
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                  ),
-                  for (final item in entry.value) _agendaTile(item),
-                ],
-              ] else ...[
+              ] else if (_tab == 1)
+                ..._agendaContents(material)
+              else ...[
                 if (_habits.isEmpty)
                   const _EmptyCard('Henüz bir alışkanlık eklemedin.'),
                 for (final habit in _habits) _habitTile(habit, canDelete: true),
@@ -306,23 +422,141 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
     );
   }
 
-  Widget _agendaTile(AgendaItem item) {
+  List<Widget> _agendaContents(MaterialLocalizations material) {
+    final filtered = findAgendaItems(_items, _agendaSearch.text, _agendaFilter);
+    final days = <DateTime, List<AgendaItem>>{};
+    for (final item in filtered) {
+      (days[item.date] ??= []).add(item);
+    }
+    const labels = {
+      AgendaFilter.all: 'Tümü',
+      AgendaFilter.pending: 'Bekleyen',
+      AgendaFilter.completed: 'Tamamlanan',
+    };
+    return [
+      TextField(
+        key: const ValueKey('agenda-search'),
+        controller: _agendaSearch,
+        onChanged: (_) => setState(() {}),
+        textInputAction: TextInputAction.search,
+        decoration: InputDecoration(
+          labelText: 'Ajandada ara',
+          prefixIcon: const Icon(Icons.search_rounded),
+          suffixIcon: _agendaSearch.text.isEmpty
+              ? null
+              : IconButton(
+                  tooltip: 'Aramayı temizle',
+                  onPressed: () => setState(_agendaSearch.clear),
+                  icon: const Icon(Icons.close_rounded),
+                ),
+          border: const OutlineInputBorder(),
+        ),
+      ),
+      const SizedBox(height: 10),
+      Wrap(
+        spacing: 8,
+        children: [
+          for (final entry in labels.entries)
+            ChoiceChip(
+              label: Text(entry.value),
+              selected: _agendaFilter == entry.key,
+              onSelected: (_) => setState(() => _agendaFilter = entry.key),
+            ),
+        ],
+      ),
+      const SizedBox(height: 14),
+      if (days.isEmpty)
+        _EmptyCard(
+          _items.isEmpty ? 'Ajandanda kayıt yok.' : 'Eşleşen kayıt yok.',
+        ),
+      for (final entry in days.entries) ...[
+        Padding(
+          padding: const EdgeInsets.only(bottom: 8, top: 8),
+          child: Text(
+            material.formatFullDate(entry.key),
+            style: Theme.of(context).textTheme.titleMedium,
+          ),
+        ),
+        for (final item in entry.value) _agendaTile(item),
+      ],
+    ];
+  }
+
+  Widget? _reminderNotice() {
+    final now = DateTime.now();
+    final hasUpcoming = _items.any(
+      (item) => item.reminderAt?.isAfter(now) ?? false,
+    );
+    final (message, action) = switch (_reminderStatus) {
+      ReminderStatus.ready => (null, null),
+      ReminderStatus.permissionRequired when hasUpcoming => (
+        'Saatli kayıtları hatırlatmak için bildirimleri aç.',
+        _requestedReminderPermission ? 'Ayarları aç' : 'Bildirimleri aç',
+      ),
+      ReminderStatus.permissionRequired => (null, null),
+      ReminderStatus.limited => (
+        'En yakın 64 bildirim hazır. Uygulamayı tekrar açtığında sıradakiler planlanır.',
+        null,
+      ),
+      ReminderStatus.failed => (
+        'Telefon bildirimleri güncellenemedi. Ajanda kayıtların cihazda duruyor.',
+        'Tekrar dene',
+      ),
+    };
+    if (message == null) return null;
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(message),
+            if (action != null)
+              TextButton(
+                onPressed: _changingReminderSettings || _writing
+                    ? null
+                    : _changeReminderSettings,
+                child: Text(action),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _agendaTile(AgendaItem item, {bool showDate = false}) {
     final minute = item.minuteOfDay;
     final time = minute == null
         ? null
         : TimeOfDay(hour: minute ~/ 60, minute: minute % 60).format(context);
+    final isFuture = item.date.isAfter(_today);
+    final base = isFuture ? item.date : _today;
+    final postponed = DateTime(base.year, base.month, base.day + 1);
+    final subtitle = [
+      if (showDate)
+        MaterialLocalizations.of(context).formatMediumDate(item.date),
+      if (time != null) time,
+    ].join(' · ');
     return _RecordCard(
       key: ValueKey('item-${item.id}'),
       title: item.title,
-      subtitle: time,
+      subtitle: subtitle.isEmpty ? null : subtitle,
       done: item.done,
       onChanged: _writing
           ? null
           : (value) => _change(() => _store.saveItem(item.withDone(value))),
-      onEdit: _writing ? null : () => _editItem(item),
-      onDelete: _writing
-          ? null
-          : () => _confirmDelete(() => _store.deleteItem(item.id!)),
+      actions: {
+        if (!_writing) ...{
+          'Düzenle': () => _editItem(item),
+          if (!item.done && !postponed.isAfter(lastAgendaDay))
+            (isFuture ? 'Bir gün ertele' : 'Yarına ertele'): () =>
+                _postpone(item, postponed),
+          if (!_openingCalendar)
+            'Telefon takvimine ekle': () => _openCalendar(item),
+          'Sil': () => _confirmDelete(() => _store.deleteItem(item.id!)),
+        },
+      },
     );
   }
 
@@ -332,9 +566,10 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
       title: habit.title,
       done: habit.completedOn == dayKey(_today),
       onChanged: _writing ? null : (value) => _setHabit(habit, value),
-      onDelete: canDelete && !_writing
-          ? () => _confirmDelete(() => _store.deleteHabit(habit.id))
-          : null,
+      actions: {
+        if (canDelete && !_writing)
+          'Sil': () => _confirmDelete(() => _store.deleteHabit(habit.id)),
+      },
     );
   }
 }
@@ -367,16 +602,14 @@ class _RecordCard extends StatelessWidget {
     required this.done,
     required this.onChanged,
     this.subtitle,
-    this.onEdit,
-    this.onDelete,
+    this.actions = const {},
   });
 
   final String title;
   final bool done;
   final ValueChanged<bool>? onChanged;
   final String? subtitle;
-  final VoidCallback? onEdit;
-  final VoidCallback? onDelete;
+  final Map<String, VoidCallback> actions;
 
   @override
   Widget build(BuildContext context) => Card(
@@ -401,15 +634,13 @@ class _RecordCard extends StatelessWidget {
             subtitle: subtitle == null ? null : Text(subtitle!),
           ),
         ),
-        if (onEdit != null || onDelete != null)
+        if (actions.isNotEmpty)
           PopupMenuButton<VoidCallback>(
             tooltip: 'Kayıt seçenekleri',
             onSelected: (action) => action(),
             itemBuilder: (context) => [
-              if (onEdit != null)
-                PopupMenuItem(value: onEdit, child: const Text('Düzenle')),
-              if (onDelete != null)
-                PopupMenuItem(value: onDelete, child: const Text('Sil')),
+              for (final action in actions.entries)
+                PopupMenuItem(value: action.value, child: Text(action.key)),
             ],
           ),
       ],

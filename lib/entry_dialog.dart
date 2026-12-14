@@ -1,5 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'agenda_store.dart';
+import 'time_wheel_sheet.dart';
+
 class EntryDialog extends StatefulWidget {
   const EntryDialog({
     super.key,
@@ -45,15 +48,16 @@ class _EntryDialogState extends State<EntryDialog> {
       context: context,
       initialDate: _date,
       firstDate: DateTime(1900),
-      lastDate: DateTime(2200, 12, 31),
+      lastDate: lastAgendaDay,
     );
     if (mounted && picked != null) setState(() => _date = picked);
   }
 
   Future<void> _pickTime() async {
-    final picked = await showTimePicker(
-      context: context,
-      initialTime: _time ?? TimeOfDay.now(),
+    FocusManager.instance.primaryFocus?.unfocus();
+    final picked = await showAgendaTimePicker(
+      context,
+      _time ?? TimeOfDay.now(),
     );
     if (mounted && picked != null) setState(() => _time = picked);
   }
@@ -120,7 +124,9 @@ class _EntryDialogState extends State<EntryDialog> {
                     TextButton.icon(
                       onPressed: _saving ? null : _pickTime,
                       icon: const Icon(Icons.schedule_rounded),
-                      label: Text(time?.format(context) ?? 'Saat ekle'),
+                      label: Text(
+                        time == null ? 'Saat ekle' : formatAgendaTime(time),
+                      ),
                     ),
                     if (time != null)
                       IconButton(

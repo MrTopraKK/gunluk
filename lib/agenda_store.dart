@@ -1,5 +1,7 @@
 import 'package:sqflite/sqflite.dart';
 
+final lastAgendaDay = DateTime(2200, 12, 31);
+
 String dayKey(DateTime date) {
   final month = date.month.toString().padLeft(2, '0');
   final day = date.day.toString().padLeft(2, '0');
@@ -20,6 +22,22 @@ class AgendaItem {
   final DateTime date;
   final int? minuteOfDay;
   final bool done;
+
+  DateTime? get scheduledAt {
+    final minute = minuteOfDay;
+    if (minute == null) return null;
+    return DateTime(date.year, date.month, date.day, minute ~/ 60, minute % 60);
+  }
+
+  DateTime? get reminderAt => done ? null : scheduledAt;
+
+  AgendaItem onDate(DateTime newDate) => AgendaItem(
+    id: id,
+    title: title,
+    date: newDate,
+    minuteOfDay: minuteOfDay,
+    done: done,
+  );
 
   AgendaItem withDone(bool value) => AgendaItem(
     id: id,
